@@ -4,6 +4,8 @@
 //  Created by LAYERED.work
 //  License: MIT
 
+import Foundation
+
 /// Generates ANSI escape codes for terminal formatting.
 ///
 /// `ANSIRenderer` translates `TextStyle` and `Color` into the corresponding
@@ -20,6 +22,58 @@ enum ANSIRenderer {
 
     /// Dim/faint text style code.
     static let dim = "\(csi)2m"
+
+    // MARK: - Color Depth
+
+    /// How RGB colors are sent to the terminal.
+    enum ColorDepth: Sendable {
+        /// 24-bit `38;2;r;g;b` sequences.
+        case trueColor
+        /// The xterm 256-color palette, `38;5;n`.
+        case ansi256
+    }
+
+    /// The depth this process renders at, read once from the environment.
+    static let colorDepth: ColorDepth = detectColorDepth(environment: ProcessInfo.processInfo.environment)
+
+    /// 24-bit only when the terminal says so through `COLORTERM`
+    /// (`truecolor` or `24bit`), the de facto convention. Terminals that
+    /// don't support it, such as macOS Terminal.app before macOS 26, misread
+    /// `38;2;r;g;b`: the numbers after the `2` land as plain SGR attributes,
+    /// so a 5 blinks and a 7 inverts. Those get the 256-color palette, which
+    /// every terminal in use understands. Users can force 24-bit with
+    /// `COLORTERM=truecolor`.
+    static func detectColorDepth(environment: [String: String]) -> ColorDepth {
+        switch environment["COLORTERM"]?.lowercased() {
+        case "truecolor", "24bit": return .trueColor
+        default: return .ansi256
+        }
+    }
+
+    /// The xterm 256-color palette entry nearest an RGB color: the closer of
+    /// the 6x6x6 cube (16...231) and the 24-step grey ramp (232...255).
+    static func nearestPalette256(red: UInt8, green: UInt8, blue: UInt8) -> UInt8 {
+        let levels = [0, 95, 135, 175, 215, 255]
+        func cubeIndex(_ value: Int) -> Int {
+            value < 48 ? 0 : value < 115 ? 1 : (value - 35) / 40
+        }
+        func distance(_ a: (Int, Int, Int), _ b: (Int, Int, Int)) -> Int {
+            let dr = a.0 - b.0, dg = a.1 - b.1, db = a.2 - b.2
+            return dr * dr + dg * dg + db * db
+        }
+        let rgb = (Int(red), Int(green), Int(blue))
+        let (ri, gi, bi) = (cubeIndex(rgb.0), cubeIndex(rgb.1), cubeIndex(rgb.2))
+        let cube = (levels[ri], levels[gi], levels[bi])
+        let cubeEntry = 16 + 36 * ri + 6 * gi + bi
+
+        let mean = (rgb.0 + rgb.1 + rgb.2) / 3
+        let greyStep = mean < 8 ? 0 : min(23, (mean - 8 + 5) / 10)
+        let greyValue = 8 + 10 * greyStep
+        let greyEntry = 232 + greyStep
+
+        let useGrey = distance(rgb, (greyValue, greyValue, greyValue)) < distance(rgb, cube)
+        return UInt8(useGrey ? greyEntry : cubeEntry)
+    }
 
     // MARK: - SGR Style Codes
 
@@ -188,11 +242,16 @@ private extension ANSIRenderer {
         return codes
     }
 
+}
+
+// MARK: - Color Codes
+
+extension ANSIRenderer {
     /// Generates the ANSI codes for a foreground color.
     ///
     /// - Parameter color: The color.
     /// - Returns: The ANSI code strings.
-    static func foregroundCodes(for color: Color) -> [String] {
+    static func foregroundCodes(for color: Color, depth: ColorDepth = colorDepth) -> [String] {
         switch color.value {
         case .standard(let ansi):
             return ["\(ansi.foregroundCode)"]
@@ -201,6 +260,9 @@ private extension ANSIRenderer {
         case .palette256(let index):
             return ["38", "5", "\(index)"]
         case .rgb(let red, let green, let blue):
+            if depth == .ansi256 {
+                return ["38", "5", "\(nearestPalette256(red: red, green: green, blue: blue))"]
+            }
             return ["38", "2", "\(red)", "\(green)", "\(blue)"]
         case .semantic:
             fatalError("Semantic color must be resolved before rendering. Call Color.resolve(with:) first.")
@@ -211,7 +273,7 @@ private extension ANSIRenderer {
     ///
     /// - Parameter color: The color.
     /// - Returns: The ANSI code strings.
-    static func backgroundCodes(for color: Color) -> [String] {
+    static func backgroundCodes(for color: Color, depth: ColorDepth = colorDepth) -> [String] {
         switch color.value {
         case .standard(let ansi):
             return ["\(ansi.backgroundCode)"]
@@ -220,6 +282,9 @@ private extension ANSIRenderer {
         case .palette256(let index):
             return ["48", "5", "\(index)"]
         case .rgb(let red, let green, let blue):
+            if depth == .ansi256 {
+                return ["48", "5", "\(nearestPalette256(red: red, green: green, blue: blue))"]
+            }
             return ["48", "2", "\(red)", "\(green)", "\(blue)"]
         case .semantic:
             fatalError("Semantic color must be resolved before rendering. Call Color.resolve(with:) first.")
